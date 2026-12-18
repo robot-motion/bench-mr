@@ -1,0 +1,68 @@
+#### Headless, CPU-only demo image for Bench-MR (motion planning benchmark for wheeled robots).
+####
+#### Follows the upstream CircleCI recipe (.circleci/config.yml) instead of the root Dockerfile:
+#### libccd 1.4, SBPL 1.3.1 and OMPL 1.5.0 (pinned; the root Dockerfile clones OMPL master)
+#### are built from source, then the `benchmark` executable. The Jupyter Lab front-end of the
+#### root Dockerfile is replaced by a headless Python run of the same `mpb.py` front-end.
+#### Base: Ubuntu 20.04 (Python 3.8 with distro numpy/matplotlib/pandas/seaborn/scipy).
+####
+#### Clone with submodules (third_party/{chomp,steering_functions,params,collision2d,stb}):
+####   git clone --recursive <repo url> && cd bench-mr
+#### Build (from the repository root; MAKE_JOBS defaults to 3):
+####   docker build -f docker/Dockerfile.demo -t osrr/robot-motion__bench-mr:demo .
+#### Run the demo (reduced version of the CI script python/benchmark_corridor.py: procedurally
+#### generated corridor grid (radius 3, seed 1), Reeds-Shepp steering, 10 planners x DEMO_RUNS runs; prints a
+#### per-planner table and "[demo] RESULT: PASS|FAIL", writes JSON results + PNG plots):
+####   docker run --rm --name osrr_benchmr -v "$PWD/out:/out" -e DEMO_OUT=/out \
+####     osrr/robot-motion__bench-mr:demo
+#### Options (environment variables, see docker/run_demo.py):
+####   DEMO_RUNS [3]  DEMO_TIME [3.0] (max planning time per run, s)
+####   DEMO_PLANNERS [rrt,rrt_star,informed_rrt_star,sorrt_star,prm_star,cforest,bfmt,spars2,sbpl_adstar,sbpl_mha]
+####   DEMO_STEER [reeds_shepp]  DEMO_OUT [a new temporary directory]
+####     (DEMO_STEER is a comma list, e.g. reeds_shepp,dubins,posq,cc_reeds_shepp; one benchmark
+####      per steer function, PASS needs every steer function to pass)
+#### Benchmark a JSON configuration directly:
+####   docker run --rm -it osrr/robot-motion__bench-mr:demo bash -c "cd bin && ./benchmark <config.json>"
+FROM ubuntu:20.04
+
+ARG MAKE_JOBS=3
+ENV LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential m4 cmake pkg-config git wget unzip ca-certificates \
+      libboost-dev libboost-system-dev libboost-thread-dev libboost-program-options-dev \
+      libboost-filesystem-dev libboost-serialization-dev \
+      libeigen3-dev freeglut3-dev libglu1-mesa-dev libpng-dev libexpat1-dev libcairo2-dev \
+      nlohmann-json3-dev \
+      python3 python3-pip python3-numpy python3-scipy python3-matplotlib python3-pandas \
+      python3-seaborn python3-click python3-psutil python3-bitarray \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir "tqdm>=4.36,<5"
+
+WORKDIR /opt/deps
+# libccd 1.4 (single-precision, as in the upstream Dockerfile/CI)
+RUN wget -q https://github.com/danfis/libccd/archive/v1.4.zip && unzip -q v1.4.zip && \
+    cd libccd-1.4/src && sed -i '1i #define CCD_FLOAT' ccd/vec3.h && \
+    make -j"${MAKE_JOBS}" && make install && cd /opt/deps && rm -rf libccd-1.4 v1.4.zip
+# SBPL 1.3.1
+RUN git clone -q --depth 1 -b 1.3.1 https://github.com/sbpl/sbpl.git && \
+    cmake -S sbpl -B sbpl/build -DCMAKE_BUILD_TYPE=Release && \
+    make -C sbpl/build -j"${MAKE_JOBS}" && make -C sbpl/build install && rm -rf sbpl
+# OMPL 1.5.0 (find_package(ompl 1.5) in CMakeLists.txt); no Python bindings
+RUN git clone -q --depth 1 -b 1.5.0 https://github.com/ompl/ompl.git && \
+    cmake -S ompl -B ompl/build -DCMAKE_BUILD_TYPE=Release -DOMPL_BUILD_DEMOS=OFF \
+      -DOMPL_BUILD_TESTS=OFF -DOMPL_BUILD_PYBINDINGS=OFF -DOMPL_REGISTRATION=OFF && \
+    make -C ompl/build -j"${MAKE_JOBS}" && make -C ompl/build install && rm -rf ompl && ldconfig
+
+COPY . /opt/bench-mr
+WORKDIR /opt/bench-mr
+RUN test -f third_party/chomp/CMakeLists.txt || \
+      (echo "third_party submodules missing: clone with --recursive" && exit 1)
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && \
+    make -C build -j"${MAKE_JOBS}" benchmark && \
+    (cd bin && (./benchmark || true) && test -f benchmark_template.json)
+
+RUN useradd -m -u 1000 mpb && chown -R mpb:mpb /opt/bench-mr/bin
+USER mpb
+ENV MPLBACKEND=Agg
+CMD ["python3", "/opt/bench-mr/docker/run_demo.py"]
